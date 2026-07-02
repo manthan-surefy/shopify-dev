@@ -1,0 +1,189 @@
+{
+  "name": "Shopify Invoice App - Full Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify-order",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-orders-create",
+      "name": "Webhook: Order Created",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "order-paid",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-orders-paid",
+      "name": "Webhook: Order Paid",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 500]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "refund-created",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-refund",
+      "name": "Webhook: Refund Created",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 700]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "1", "name": "shop_domain",          "value": "={{ $json.body.shop_domain ?? $json.shop_domain }}", "type": "string" },
+            { "id": "2", "name": "shopify_order_id",     "value": "={{ $json.body.shopify_order_id ?? $json.shopify_order_id }}", "type": "string" },
+            { "id": "3", "name": "shopify_webhook_id",   "value": "={{ $json.headers?.['x-shopify-webhook-id'] ?? $json.shopify_webhook_id }}", "type": "string" },
+            { "id": "4", "name": "order_number",         "value": "={{ $json.body.order_number ?? $json.order_number }}", "type": "string" },
+            { "id": "5", "name": "order_name",           "value": "={{ $json.body.order_name ?? $json.order_name }}", "type": "string" },
+            { "id": "6", "name": "financial_status",     "value": "={{ $json.body.financial_status ?? $json.financial_status }}", "type": "string" },
+            { "id": "7", "name": "fulfillment_status",   "value": "={{ $json.body.fulfillment_status ?? $json.fulfillment_status }}", "type": "string" },
+            { "id": "8", "name": "currency",             "value": "={{ $json.body.currency ?? $json.currency }}", "type": "string" },
+            { "id": "9", "name": "presentment_currency", "value": "={{ $json.body.presentment_currency ?? $json.presentment_currency }}", "type": "string" },
+            { "id": "10","name": "subtotal_price",       "value": "={{ $json.body.subtotal_price ?? $json.subtotal_price }}", "type": "string" },
+            { "id": "11","name": "total_tax",            "value": "={{ $json.body.total_tax ?? $json.total_tax }}", "type": "string" },
+            { "id": "12","name": "total_discounts",      "value": "={{ $json.body.total_discounts ?? $json.total_discounts }}", "type": "string" },
+            { "id": "13","name": "total_shipping",       "value": "={{ $json.body.total_shipping ?? $json.total_shipping }}", "type": "string" },
+            { "id": "14","name": "total_price",          "value": "={{ $json.body.total_price ?? $json.total_price }}", "type": "string" },
+            { "id": "15","name": "customer_name",        "value": "={{ $json.body.customer_name ?? $json.customer_name }}", "type": "string" },
+            { "id": "16","name": "customer_email",       "value": "={{ $json.body.customer_email ?? $json.customer_email }}", "type": "string" },
+            { "id": "17","name": "billing_address",      "value": "={{ $json.body.billing_address ?? $json.billing_address }}", "type": "object" },
+            { "id": "18","name": "shipping_address",     "value": "={{ $json.body.shipping_address ?? $json.shipping_address }}", "type": "object" },
+            { "id": "19","name": "line_items",           "value": "={{ $json.body.line_items ?? $json.line_items }}", "type": "array" },
+            { "id": "20","name": "created_at",           "value": "={{ $json.body.created_at ?? $json.created_at }}", "type": "string" },
+            { "id": "21","name": "processed_at",         "value": "={{ $json.body.processed_at ?? $json.processed_at }}", "type": "string" },
+            { "id": "22","name": "invoice_status",       "value": "=pending", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "map-order-fields",
+      "name": "Map Order Fields",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "collection": "orders",
+        "fields": "shop_domain, shopify_order_id, shopify_webhook_id, order_number, order_name, financial_status, fulfillment_status, currency, presentment_currency, subtotal_price, total_tax, total_discounts, total_shipping, total_price, customer_name, customer_email, billing_address, shipping_address, line_items, created_at, processed_at, invoice_status",
+        "options": {
+          "upsert": true,
+          "upsertFields": "shop_domain,shopify_order_id"
+        }
+      },
+      "id": "insert-mongodb",
+      "name": "Save to MongoDB",
+      "type": "n8n-nodes-base.mongoDb",
+      "typeVersion": 1,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"received\": true }",
+        "options": {}
+      },
+      "id": "respond-200",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "collection": "orders",
+        "updateKey": "shopify_order_id",
+        "fields": "financial_status,processed_at",
+        "options": {}
+      },
+      "id": "update-order-paid",
+      "name": "Update Order → Paid",
+      "type": "n8n-nodes-base.mongoDb",
+      "typeVersion": 1,
+      "position": [460, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"received\": true }",
+        "options": {}
+      },
+      "id": "respond-paid-200",
+      "name": "Respond 200 (paid)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [680, 500]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "collection": "refunds",
+        "fields": "shop, refund_id, shopify_order_id, created_at, note, refund_line_items, transactions",
+        "options": {}
+      },
+      "id": "insert-refund",
+      "name": "Save Refund to MongoDB",
+      "type": "n8n-nodes-base.mongoDb",
+      "typeVersion": 1,
+      "position": [460, 700]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"received\": true }",
+        "options": {}
+      },
+      "id": "respond-refund-200",
+      "name": "Respond 200 (refund)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [680, 700]
+    }
+  ],
+  "connections": {
+    "Webhook: Order Created": {
+      "main": [[{ "node": "Map Order Fields", "type": "main", "index": 0 }]]
+    },
+    "Map Order Fields": {
+      "main": [[{ "node": "Save to MongoDB", "type": "main", "index": 0 }]]
+    },
+    "Save to MongoDB": {
+      "main": [[{ "node": "Respond 200", "type": "main", "index": 0 }]]
+    },
+    "Webhook: Order Paid": {
+      "main": [[{ "node": "Update Order → Paid", "type": "main", "index": 0 }]]
+    },
+    "Update Order → Paid": {
+      "main": [[{ "node": "Respond 200 (paid)", "type": "main", "index": 0 }]]
+    },
+    "Webhook: Refund Created": {
+      "main": [[{ "node": "Save Refund to MongoDB", "type": "main", "index": 0 }]]
+    },
+    "Save Refund to MongoDB": {
+      "main": [[{ "node": "Respond 200 (refund)", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 3,
+  "updatedAt": "2026-06-26T00:00:00.000Z",
+  "versionId": "1"
+}
