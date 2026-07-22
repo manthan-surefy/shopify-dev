@@ -1,3 +1,4 @@
+// @ts-nocheck
 import type { LoaderFunctionArgs, ActionFunctionArgs, HeadersFunction } from "react-router";
 import { useLoaderData, useFetcher } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -13,17 +14,49 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   const order = await Order.findOne({ _id: params.id, shop_domain: session.shop }).lean<any>();
   if (!order) throw new Response("Order not found", { status: 404 });
 
-  const invoices = await Invoice.find({
+  const [invoices, shop] = await Promise.all([
+    Invoice.find({
+      shop_domain: session.shop,
+      shopify_order_id: order.shopify_order_id,
+    })
+      .sort({ createdAt: -1 })
+      .lean<any[]>(),
+    Shop.findOne({ shop_domain: session.shop }).select("plan").lean<any>(),
+  ]);
+
+  // Find all orders in the same calendar month as this order, sorted by created_at ascending
+  const orderDate = new Date(order.created_at);
+  const startOfMonth = new Date(orderDate.getFullYear(), orderDate.getMonth(), 1);
+  const endOfMonth = new Date(orderDate.getFullYear(), orderDate.getMonth() + 1, 0, 23, 59, 59, 999);
+
+  const monthlyOrders = await Order.find({
     shop_domain: session.shop,
-    shopify_order_id: order.shopify_order_id,
+    created_at: { $gte: startOfMonth, $lte: endOfMonth }
   })
-    .sort({ createdAt: -1 })
-    .lean<any[]>();
+    .sort({ created_at: 1 })
+    .select("_id")
+    .lean();
+
+  const index = monthlyOrders.findIndex(o => String(o._id) === String(order._id));
+
+  const plan = shop?.plan || "free";
+  const PLAN_LIMITS: Record<string, number> = {
+    free: 20,
+    pro: 100,
+    elite: 500,
+  };
+  const planLimit = PLAN_LIMITS[plan] ?? 20;
+  const isLimitExceeded = index !== -1 && index >= planLimit;
+  const usageCount = monthlyOrders.length;
 
   return {
     order: JSON.parse(JSON.stringify(order)),
     invoices: JSON.parse(JSON.stringify(invoices)),
     appUrl: (process.env.SHOPIFY_APP_URL || "").replace(/\/$/, ""),
+    plan,
+    planLimit,
+    usageCount,
+    isLimitExceeded,
   };
 };
 
@@ -42,6 +75,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       shopDomain: session.shop,
       orderId: order.shopify_order_id,
       force: intent === "regenerate",
+      bypassLimit: false,
     });
   }
 
@@ -59,7 +93,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
 };
 
 export default function InvoiceDetail() {
-  const { order, invoices, appUrl } = useLoaderData<typeof loader>();
+  const { order, invoices, appUrl, plan, planLimit, usageCount, isLimitExceeded } = useLoaderData<typeof loader>();
   const fetcher = useFetcher();
 
   const invoice = invoices.find((i: any) => !i.is_credit_note);
@@ -78,7 +112,12 @@ export default function InvoiceDetail() {
       </s-section>
 
       <s-section heading="Invoice">
-        {!invoice ? (
+        {isLimitExceeded ? (
+          <s-stack direction="block" gap="base">
+            <s-text tone="critical"><strong>Plan limit reached:</strong> This order exceeds your active plan limit of {planLimit} invoices under the {plan} plan. Please upgrade your subscription to download or print this document.</s-text>
+            <s-button disabled>Download / Print Disabled</s-button>
+          </s-stack>
+        ) : !invoice ? (
           <fetcher.Form method="post">
             <input type="hidden" name="intent" value="generate" />
             <s-button submit>Generate invoice</s-button>

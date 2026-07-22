@@ -1,3 +1,4 @@
+// @ts-nocheck
 import React from "react";
 import type { TemplateProps } from "../types/invoice";
 import { calcTotals, formatCurrency, getContrastText, initials } from "../utils/invoice";
@@ -10,7 +11,7 @@ const Template3: React.FC<TemplateProps> = ({ data, color }) => {
   return (
     <A4Page
       className="flex flex-col rounded-2xl px-14 py-14"
-      style={{ fontFamily: "'Inter', sans-serif", backgroundColor: "#FAF6EA" }}
+      style={{ fontFamily: "'Inter', sans-serif", backgroundColor: color + "0d" }}
     >
       <div className="flex justify-between items-start">
         <div

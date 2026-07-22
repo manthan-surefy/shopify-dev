@@ -6,13 +6,13 @@ import { Order } from "./models.server";
  * ($setOnInsert), so this can be used both for the one-time backfill
  * on install and as an on-demand "Sync now" action.
  */
-export async function syncOrdersFromShopify(admin: any, shop: string, { maxOrders = 500 } = {}) {
+export async function syncOrdersFromShopify(admin: any, shop: string, { maxOrders = 500 } = {}): Promise<{ totalSeen: number; totalInserted: number }> {
   let cursor: string | null = null;
   let totalSeen = 0;
   let totalInserted = 0;
 
   do {
-    const res = await admin.graphql(
+    const res: any = await admin.graphql(
       `#graphql
       query GetOrders($cursor: String) {
         orders(first: 50, after: $cursor, sortKey: CREATED_AT, reverse: true) {
@@ -54,9 +54,9 @@ export async function syncOrdersFromShopify(admin: any, shop: string, { maxOrder
       { variables: { cursor } },
     );
 
-    const { data } = await res.json();
+    const { data }: any = await res.json();
     const orders = data?.orders?.nodes ?? [];
-    const pageInfo = data?.orders?.pageInfo;
+    const pageInfo: any = data?.orders?.pageInfo;
 
     const docs = orders.map((o: any) => ({
       shop_domain:          shop,

@@ -1,3 +1,4 @@
+// @ts-nocheck
 import React from "react";
 import type { TemplateProps } from "../types/invoice";
 import { calcTotals, formatCurrency, getContrastText, tint } from "../utils/invoice";

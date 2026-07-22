@@ -158,6 +158,25 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
   }
 
+  if (intent === "delete_rule") {
+    try {
+      const id = form.get("rule_id");
+      await AutomationRule.deleteOne({ _id: id, shop_domain: session.shop });
+
+      // Find the next active rule to select it
+      const nextRule = await AutomationRule.findOne({ shop_domain: session.shop }).sort({ createdAt: 1 });
+
+      return {
+        ok: true,
+        message: "Rule deleted successfully!",
+        nextRuleId: nextRule ? String(nextRule._id) : "",
+      };
+    } catch (err: any) {
+      console.error("Delete rule error:", err);
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
   return { ok: false };
 };
 
@@ -203,6 +222,8 @@ export default function Automation() {
         
         if (fetcher.data.ruleId) {
           setActiveRuleId(fetcher.data.ruleId);
+        } else if (fetcher.data.nextRuleId !== undefined) {
+          setActiveRuleId(fetcher.data.nextRuleId);
         }
         return () => clearTimeout(timer);
       }
@@ -243,6 +264,16 @@ export default function Automation() {
 
   const handleCreateRule = () => {
     fetcher.submit({ intent: "create_rule" }, { method: "post" });
+  };
+
+  const handleDeleteRule = () => {
+    if (!activeRuleId) return;
+    if (confirm("Are you sure you want to delete this automation rule?")) {
+      fetcher.submit(
+        { intent: "delete_rule", rule_id: activeRuleId },
+        { method: "post" }
+      );
+    }
   };
 
   return (
@@ -477,6 +508,16 @@ export default function Automation() {
             </div>
 
             <div className="form-submit-panel">
+              {activeRuleId && (
+                <button
+                  type="button"
+                  onClick={handleDeleteRule}
+                  disabled={fetcher.state !== "idle"}
+                  className="btn-delete-rule"
+                >
+                  Delete Rule
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={fetcher.state !== "idle"}
@@ -949,6 +990,29 @@ const css = `
   .btn-save-rule:disabled {
     background: #d1d5db;
     color: #9ca3af;
+    cursor: not-allowed;
+  }
+
+  .btn-delete-rule {
+    background: #ef4444;
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    padding: 12px 24px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.2s;
+    margin-right: 12px;
+  }
+
+  .btn-delete-rule:hover {
+    background: #dc2626;
+  }
+
+  .btn-delete-rule:disabled {
+    background: #fca5a5;
+    color: #ffffff;
     cursor: not-allowed;
   }
 

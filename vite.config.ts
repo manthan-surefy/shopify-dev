@@ -25,8 +25,8 @@ if (host === "localhost") {
   hmrConfig = {
     protocol: "ws",
     host: "localhost",
-    port: 64999,
-    clientPort: 64999,
+    port: 61999,
+    clientPort: 61999,
   };
 } else {
   hmrConfig = {
@@ -39,6 +39,7 @@ if (host === "localhost") {
 
 export default defineConfig({
   server: {
+    host: "127.0.0.1",
     allowedHosts: [host],
     cors: {
       preflightContinue: true,

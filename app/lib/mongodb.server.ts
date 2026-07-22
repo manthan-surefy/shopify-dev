@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { startDelayedJobProcessor } from "./automation.server";
 
 let isConnected = false;
 
@@ -11,4 +12,11 @@ export async function connectMongo() {
   await mongoose.connect(uri, { dbName: process.env.MONGODB_DB || "invoice_app" });
   isConnected = true;
   console.log("✅ MongoDB connected");
+
+  // Start background queue runner
+  try {
+    startDelayedJobProcessor();
+  } catch (err) {
+    console.error("Failed to start delayed job processor:", err);
+  }
 }

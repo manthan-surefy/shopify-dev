@@ -4,7 +4,7 @@ import type {
   HeadersFunction,
 } from "react-router";
 import { useState, useEffect } from "react";
-import { useLoaderData, useFetcher } from "react-router";
+import { useLoaderData, useFetcher, useNavigate } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import { connectMongo } from "../lib/mongodb.server";
@@ -15,10 +15,44 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
   await connectMongo();
 
-  const shop = await Shop.findOne({ shop_domain: session.shop }).lean<any>();
+  let shop = await Shop.findOne({ shop_domain: session.shop }).lean<any>();
   const settings = await ShopSettings.findOne({
     shop_domain: session.shop,
   }).lean<any>();
+
+  if (!shop?.onboarding_completed) {
+    let needsUpdate = false;
+    const updates: any = {};
+
+    // Auto-detect step 3: Configure store details (when legal_name and address1 exist)
+    if (!shop?.onboarding_step_3 && shop?.legal_name && shop?.address1) {
+      updates.onboarding_step_3 = true;
+      needsUpdate = true;
+    }
+
+    // Auto-detect step 2: Customizations (when template_customizations has values)
+    if (!shop?.onboarding_step_2 && settings?.template_customizations && settings.template_customizations.size > 0) {
+      updates.onboarding_step_2 = true;
+      needsUpdate = true;
+    }
+
+    // Auto-detect step 4: Pricing upgraded (when plan is not free)
+    if (!shop?.onboarding_step_4 && shop?.plan && shop.plan !== "free") {
+      updates.onboarding_step_4 = true;
+      needsUpdate = true;
+    }
+
+    if (needsUpdate) {
+      await Shop.updateOne({ shop_domain: session.shop }, { $set: updates });
+      shop = await Shop.findOne({ shop_domain: session.shop }).lean<any>();
+    }
+
+    // Auto-complete onboarding if all 4 steps are complete
+    if (shop?.onboarding_step_1 && shop?.onboarding_step_2 && shop?.onboarding_step_3 && shop?.onboarding_step_4) {
+      await Shop.updateOne({ shop_domain: session.shop }, { $set: { onboarding_completed: true } });
+      shop.onboarding_completed = true;
+    }
+  }
 
   if (!shop?.onboarding_completed) {
     return {
@@ -63,21 +97,21 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   ]);
 
   // 5. Validation Warnings
-  const validationWarnings = await Order.countDocuments({
-    shop_domain: session.shop,
-    $or: [
-      { customer_email: "" },
-      { customer_email: null },
-      { "billing_address.address1": "" },
-      { "billing_address.address1": null },
-    ],
-  });
+  // const validationWarnings = await Order.countDocuments({
+  //   shop_domain: session.shop,
+  //   $or: [
+  //     { customer_email: "" },
+  //     { customer_email: null },
+  //     { "billing_address.address1": "" },
+  //     { "billing_address.address1": null },
+  //   ],
+  // });
 
   // 6. Draft Invoices
-  const draftInvoices = await Order.countDocuments({
-    shop_domain: session.shop,
-    invoice_status: "pending",
-  });
+  // const draftInvoices = await Order.countDocuments({
+  //   shop_domain: session.shop,
+  //   invoice_status: "pending",
+  // });
 
   // 7. Total Revenue
   const [currentInvoices, previousInvoices] = await Promise.all([
@@ -151,50 +185,59 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   recentInvoices.forEach((inv) => {
     const time = inv.updatedAt || inv.createdAt;
+    const docName = inv.is_credit_note ? "Refund Credit Note" : "Invoice PDF";
+    
+    // 1. Generation Activity
+    activities.push({
+      id: `gen-${inv._id}`,
+      message: `${inv.invoice_number} (${docName}) generated successfully`,
+      type: "generated",
+      date: new Date(inv.pdf_generated_at || inv.createdAt || time),
+    });
+
+    // 2. Email Sending Activity
     if (inv.email_status === "failed") {
       activities.push({
-        id: `failed-${inv._id}`,
-        message: `${inv.invoice_number} failed validation / email sending`,
+        id: `email-failed-${inv._id}`,
+        message: `${inv.invoice_number} email sending failed to ${inv.customer_email || "customer"}`,
         type: "failed",
         date: new Date(time),
       });
-    } else if (inv.status === "sent") {
+    } else if (inv.status === "sent" || inv.email_status === "sent") {
       activities.push({
-        id: `sent-${inv._id}`,
-        message: `${inv.invoice_number} sent to ${inv.customer_name || "customer"}`,
+        id: `email-sent-${inv._id}`,
+        message: `${inv.invoice_number} email sent to ${inv.customer_email || "customer"}`,
         type: "sent",
         date: new Date(inv.email_sent_at || time),
       });
+    } else if (inv.email_status === "pending") {
+      activities.push({
+        id: `email-pending-${inv._id}`,
+        message: `${inv.invoice_number} email pending for ${inv.customer_email || "customer"}`,
+        type: "pending",
+        date: new Date(time),
+      });
     }
 
+    // 3. Download Activity
     if (inv.download_count > 0) {
       activities.push({
-        id: `download-${inv._id}`,
-        message: `${inv.invoice_number} downloaded by customer`,
+        id: `download-${inv._id}-${inv.download_count}`,
+        message: `${inv.invoice_number} (${inv.is_credit_note ? "Refund" : "Invoice"}) downloaded by customer (${inv.download_count}x)`,
         type: "downloaded",
         date: new Date(time),
       });
     }
-
-    if (inv.status === "generated" && inv.email_status !== "failed" && inv.status !== "sent") {
-      activities.push({
-        id: `gen-${inv._id}`,
-        message: `${inv.invoice_number} generated successfully`,
-        type: "generated",
-        date: new Date(inv.pdf_generated_at || time),
-      });
-    }
   });
 
+  // 4. Process Orders (New order received, or imported Shopify orders)
   recentOrders.forEach((o) => {
-    if (o.invoice_status === "pending") {
-      activities.push({
-        id: `pending-${o._id}`,
-        message: `Order ${o.order_name} imported from Shopify (Pending)`,
-        type: "pending",
-        date: new Date(o.createdAt),
-      });
-    }
+    activities.push({
+      id: `order-received-${o._id}`,
+      message: `Order ${o.order_name} received from Shopify (Total: ${o.total_price} ${o.currency || "USD"})`,
+      type: o.invoice_status === "pending" ? "pending" : "order",
+      date: new Date(o.createdAt),
+    });
   });
 
   const sortedActivities = activities
@@ -216,8 +259,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       invoicesSent: { current: currentSent, previous: previousSent },
       failedInvoices: { current: currentFailed, previous: previousFailed },
       downloaded: { current: currentDownload, previous: previousDownload },
-      validationWarnings,
-      draftInvoices,
       totalRevenue: { current: currentRevenue, previous: previousRevenue },
       avgInvoiceValue: { current: currentAvg, previous: previousAvg },
     },
@@ -248,43 +289,29 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       { shop_domain: session.shop },
       {
         $set: {
-          legal_name: form.get("legal_name"),
-          address1: form.get("address1"),
-          city: form.get("city"),
-          province: form.get("province"),
-          zip: form.get("zip"),
-          country: form.get("country"),
-          tax_id: form.get("tax_id"),
-          logo_url: form.get("logo_url"),
-          invoice_prefix: form.get("invoice_prefix") || "INV",
           onboarding_completed: true,
+          onboarding_step_1: true,
+          onboarding_step_2: true,
+          onboarding_step_3: true,
+          onboarding_step_4: true,
         },
       },
-      { upsert: true },
     );
+    return { ok: true, intent };
+  }
 
-    await ShopSettings.findOneAndUpdate(
-      { shop_domain: session.shop },
-      {
-        $set: {
-          send_trigger: form.get("send_trigger") || "orders/paid",
-          auto_generate: form.get("auto_generate") === "true",
-          auto_send: form.get("auto_send") === "true",
-          allow_customer_download:
-            form.get("allow_customer_download") === "true",
-          download_access_method:
-            form.get("download_access_method") || "secure_link",
-          allow_pdf_download: form.get("allow_pdf_download") === "true",
-          allow_csv_download: form.get("allow_csv_download") === "true",
-          allow_credit_note_download:
-            form.get("allow_credit_note_download") === "true",
-          download_retention_days:
-            Number(form.get("download_retention_days")) || 30,
+  if (intent === "complete-onboarding-step") {
+    const stepNum = form.get("step");
+    if (stepNum) {
+      await Shop.findOneAndUpdate(
+        { shop_domain: session.shop },
+        {
+          $set: {
+            [`onboarding_step_${stepNum}`]: true,
+          },
         },
-      },
-      { upsert: true },
-    );
-
+      );
+    }
     return { ok: true, intent };
   }
 
@@ -295,558 +322,225 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 // Onboarding wizard
 // ─────────────────────────────────────────────────────────────────────────
 
-const STEPS = [
-  {
-    key: "legal",
-    title: "Store Legal Details",
-    subtitle: "Business name, address, contact",
-  },
-  { key: "tax", title: "Tax IDs", subtitle: "VAT, GST, ABN, etc." },
-  { key: "logo", title: "Upload Logo", subtitle: "Your business logo" },
-  {
-    key: "numbering",
-    title: "Invoice Numbering",
-    subtitle: "Prefix, sequence, reset",
-  },
-  { key: "send", title: "Send Rules", subtitle: "When and how to send" },
-  {
-    key: "downloads",
-    title: "Customer Downloads",
-    subtitle: "Portal access & permissions",
-  },
-  {
-    key: "preview",
-    title: "Preview Invoice",
-    subtitle: "Review before activating",
-  },
-];
-
-const card: React.CSSProperties = {
-  background: "#fff",
-  borderRadius: 12,
-  border: "1px solid #e3e3e3",
-  overflow: "hidden",
-  maxWidth: 880,
-  margin: "0 auto",
-};
-const sidebarItem = (active: boolean): React.CSSProperties => ({
-  display: "flex",
-  gap: 12,
-  alignItems: "flex-start",
-  padding: "12px 16px",
-  borderRadius: 8,
-  background: active ? "#f1f1f1" : "transparent",
-  cursor: "pointer",
-});
-const circle = (done: boolean, active: boolean): React.CSSProperties => ({
-  width: 22,
-  height: 22,
-  borderRadius: "50%",
-  flexShrink: 0,
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  fontSize: 12,
-  fontWeight: 600,
-  color: "#fff",
-  background: done ? "#16a34a" : active ? "#111" : "#c9c9c9",
-});
-const input: React.CSSProperties = {
-  width: "100%",
-  padding: "8px 10px",
-  border: "1px solid #d3d3d3",
-  borderRadius: 6,
-  fontSize: 14,
-  boxSizing: "border-box",
-};
-const label: React.CSSProperties = {
-  fontSize: 13,
-  fontWeight: 500,
-  marginBottom: 4,
-  display: "block",
-};
-const field: React.CSSProperties = { marginBottom: 14 };
-
 function OnboardingWizard({ shop, settings }: { shop: any; settings: any }) {
   const fetcher = useFetcher<typeof action>();
-  const [step, setStep] = useState(0);
-  const [data, setData] = useState({
-    legal_name: shop.legal_name || "",
-    address1: shop.address1 || "",
-    city: shop.city || "",
-    province: shop.province || "",
-    zip: shop.zip || "",
-    country: shop.country || "",
-    tax_id: shop.tax_id || "",
-    logo_url: shop.logo_url || "",
-    invoice_prefix: shop.invoice_prefix || "INV",
-    send_trigger: settings.send_trigger || "orders/paid",
-    auto_generate: settings.auto_generate !== false,
-    auto_send: settings.auto_send === true,
-    allow_customer_download: settings.allow_customer_download !== false,
-    download_access_method: settings.download_access_method || "secure_link",
-    allow_pdf_download: settings.allow_pdf_download !== false,
-    allow_csv_download: settings.allow_csv_download !== false,
-    allow_credit_note_download: settings.allow_credit_note_download !== false,
-    download_retention_days: settings.download_retention_days || 30,
-  });
+  const navigate = useNavigate();
 
-  const set = (k: string, v: any) => setData((d) => ({ ...d, [k]: v }));
-  const progress = Math.round((step / (STEPS.length - 1)) * 100);
-  const isLast = step === STEPS.length - 1;
-  const submitting = fetcher.state !== "idle";
+  const steps = [
+    {
+      num: 1,
+      title: "Select the template that fits your invoice style",
+      description: "Templates allow you to craft invoices that fit your business needs. Present a professional image that impresses your customers.",
+      buttonText: "Select template",
+      link: "/app/templates",
+      completed: shop.onboarding_step_1 === true,
+    },
+    {
+      num: 2,
+      title: "Edit your selected invoice template",
+      description: "Customize the fonts, colors, and layout of your selected template to match your brand style.",
+      buttonText: "Edit template",
+      link: "/app/templates",
+      completed: shop.onboarding_step_2 === true,
+    },
+    {
+      num: 3,
+      title: "Configure your store's information and language",
+      description: "Set up your business name, address, tax details, and select your preferred language.",
+      buttonText: "Configure store",
+      link: "/app/settings",
+      completed: shop.onboarding_step_3 === true,
+    },
+    {
+      num: 4,
+      title: "Select your pricing plan",
+      description: "Choose the plan that fits your business volume. Start free or upgrade for professional automation features.",
+      buttonText: "View pricing plans",
+      link: "/app/pricing",
+      completed: shop.onboarding_step_4 === true,
+    },
+  ];
 
-  const activate = () => {
+  const completedCount = steps.filter(s => s.completed).length;
+  const progressPercent = Math.round((completedCount / 4) * 100);
+  const activeStep = steps.find(s => !s.completed)?.num || 5;
+
+  const handleSkipAll = () => {
     const fd = new FormData();
     fd.set("intent", "complete-onboarding");
-    Object.entries(data).forEach(([k, v]) => fd.set(k, String(v)));
     fetcher.submit(fd, { method: "post" });
   };
 
+  const handleStepClick = (stepNum: number, link: string) => {
+    if (stepNum === 1) {
+      const fd = new FormData();
+      fd.set("intent", "complete-onboarding-step");
+      fd.set("step", "1");
+      fetcher.submit(fd, { method: "post" });
+    }
+    if (stepNum === 4) {
+      const fd = new FormData();
+      fd.set("intent", "complete-onboarding-step");
+      fd.set("step", "4");
+      fetcher.submit(fd, { method: "post" });
+    }
+    navigate(link);
+  };
+
   return (
-    <div style={{ padding: 24 }}>
-      <div style={card}>
-        {/* Header */}
-        <div style={{ padding: "16px 20px", borderBottom: "1px solid #eee" }}>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
-          >
-            <strong style={{ fontSize: 15 }}>InvoiceOps Setup</strong>
-            <span style={{ fontSize: 13, color: "#666" }}>{progress}%</span>
-          </div>
-          <div
-            style={{
-              height: 6,
-              background: "#eee",
-              borderRadius: 4,
-              marginTop: 8,
-            }}
-          >
-            <div
-              style={{
-                height: 6,
-                width: `${progress}%`,
-                background: "#16a34a",
-                borderRadius: 4,
-              }}
-            />
+    <div style={{ padding: "40px 24px", fontFamily: "Inter, -apple-system, sans-serif", background: "#f6f6f7", minHeight: "100vh" }}>
+      <h1 style={{ fontSize: "28px", fontWeight: 700, color: "#1a1a1a", textAlign: "center", marginBottom: "32px" }}>
+        Welcome to Invoice-builder
+      </h1>
+
+      <div style={{
+        background: "#fff",
+        borderRadius: "12px",
+        border: "1px solid #e3e8ec",
+        boxShadow: "0 4px 12px rgba(0, 0, 0, 0.03)",
+        maxWidth: "760px",
+        margin: "0 auto",
+        padding: "32px",
+        position: "relative"
+      }}>
+        {/* Step Guide Header */}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "20px" }}>
+          <div>
+            <h2 style={{ fontSize: "16px", fontWeight: 700, color: "#1a1a1a", margin: 0, marginBottom: "4px" }}>Step guide</h2>
+            <p style={{ fontSize: "14px", color: "#637381", margin: 0 }}>Follow this streamlined guide to quickly and easily set up your invoices.</p>
           </div>
         </div>
 
-        <div style={{ display: "flex" }}>
-          {/* Sidebar */}
-          <div
-            style={{ width: 230, padding: 12, borderRight: "1px solid #eee" }}
-          >
-            {STEPS.map((s, i) => (
-              <div
-                key={s.key}
-                style={sidebarItem(i === step)}
-                onClick={() => i < step && setStep(i)}
-              >
-                <div style={circle(i < step, i === step)}>
-                  {i < step ? "✓" : i + 1}
-                </div>
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>{s.title}</div>
-                  <div style={{ fontSize: 12, color: "#888" }}>
-                    {s.subtitle}
-                  </div>
-                </div>
-              </div>
-            ))}
+        {/* Progress Bar and Skip buttons */}
+        <div style={{ 
+          display: "flex", 
+          alignItems: "center", 
+          flexWrap: "wrap",
+          gap: "12px",
+          paddingBottom: "24px", 
+          borderBottom: "1px solid #f0f2f4",
+          marginBottom: "16px" 
+        }}>
+          <span style={{ fontSize: "13px", fontWeight: 600, color: "#212b36" }}>
+            Step {completedCount} of 4 tasks complete
+          </span>
+          <div style={{ 
+            height: "8px", 
+            width: "240px", 
+            background: "#e3e8ec", 
+            borderRadius: "4px", 
+            overflow: "hidden", 
+            margin: "0 8px" 
+          }}>
+            <div style={{ 
+              height: "100%", 
+              width: `${progressPercent}%`, 
+              background: "#16a34a", 
+              borderRadius: "4px",
+              transition: "width 0.3s ease" 
+            }} />
           </div>
+          <button
+            onClick={handleSkipAll}
+            disabled={fetcher.state !== "idle"}
+            style={{
+              padding: "6px 14px",
+              border: "1px solid #babfc3",
+              borderRadius: "6px",
+              background: "#fff",
+              color: "#212b36",
+              fontSize: "12px",
+              fontWeight: 600,
+              cursor: "pointer",
+              marginLeft: "auto",
+              boxShadow: "0 1px 0 rgba(0,0,0,0.05)"
+            }}
+          >
+            Skip all
+          </button>
+        </div>
 
-          {/* Content */}
-          <div style={{ flex: 1, padding: 24, minHeight: 380 }}>
-            <h3 style={{ marginTop: 0 }}>{STEPS[step].title}</h3>
-            <p style={{ color: "#666", fontSize: 13, marginTop: -8 }}>
-              {STEPS[step].subtitle}
-            </p>
-
-            {step === 0 && (
-              <div>
-                <div style={field}>
-                  <label style={label}>Store legal name</label>
-                  <input
-                    style={input}
-                    value={data.legal_name}
-                    onChange={(e) => set("legal_name", e.target.value)}
-                  />
-                </div>
-                <div style={field}>
-                  <label style={label}>Billing address</label>
-                  <input
-                    style={input}
-                    value={data.address1}
-                    onChange={(e) => set("address1", e.target.value)}
-                  />
-                </div>
-                <div style={{ display: "flex", gap: 10 }}>
-                  <div style={{ ...field, flex: 1 }}>
-                    <label style={label}>City</label>
-                    <input
-                      style={input}
-                      value={data.city}
-                      onChange={(e) => set("city", e.target.value)}
-                    />
-                  </div>
-                  <div style={{ ...field, flex: 1 }}>
-                    <label style={label}>State / Province</label>
-                    <input
-                      style={input}
-                      value={data.province}
-                      onChange={(e) => set("province", e.target.value)}
-                    />
-                  </div>
-                  <div style={{ ...field, flex: 1 }}>
-                    <label style={label}>ZIP / Postal code</label>
-                    <input
-                      style={input}
-                      value={data.zip}
-                      onChange={(e) => set("zip", e.target.value)}
-                    />
-                  </div>
-                </div>
-                <div style={field}>
-                  <label style={label}>Country</label>
-                  <input
-                    style={input}
-                    value={data.country}
-                    onChange={(e) => set("country", e.target.value)}
-                  />
-                </div>
-              </div>
-            )}
-
-            {step === 1 && (
-              <div style={field}>
-                <label style={label}>Tax / VAT / GST / ABN ID</label>
-                <input
-                  style={input}
-                  value={data.tax_id}
-                  onChange={(e) => set("tax_id", e.target.value)}
-                  placeholder="Leave blank if not applicable"
-                />
-              </div>
-            )}
-
-            {step === 2 && (
-              <div style={field}>
-                <label style={label}>Logo URL</label>
-                <input
-                  style={input}
-                  value={data.logo_url}
-                  onChange={(e) => set("logo_url", e.target.value)}
-                  placeholder="https://..."
-                />
-                <p style={{ fontSize: 12, color: "#888", marginTop: 6 }}>
-                  Paste a hosted image URL — direct file upload is coming in a
-                  later update.
-                </p>
-              </div>
-            )}
-
-            {step === 3 && (
-              <div>
-                <div style={field}>
-                  <label style={label}>Invoice number prefix</label>
-                  <input
-                    style={input}
-                    value={data.invoice_prefix}
-                    onChange={(e) => set("invoice_prefix", e.target.value)}
-                  />
-                </div>
-                <p style={{ fontSize: 12, color: "#888" }}>
-                  Example: {data.invoice_prefix || "INV"}-
-                  {shop.invoice_counter || 1000}, {data.invoice_prefix || "INV"}
-                  -{(shop.invoice_counter || 1000) + 1}, …
-                </p>
-              </div>
-            )}
-
-            {step === 4 && (
-              <div>
-                <div style={field}>
-                  <label style={label}>Generate invoice when</label>
-                  <select
-                    style={input}
-                    value={data.send_trigger}
-                    onChange={(e) => set("send_trigger", e.target.value)}
-                  >
-                    <option value="orders/create">Order is created</option>
-                    <option value="orders/paid">Order is paid</option>
-                    <option value="orders/fulfilled">Order is fulfilled</option>
-                  </select>
-                </div>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "center",
-                    marginBottom: 10,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={data.auto_generate}
-                    onChange={(e) => set("auto_generate", e.target.checked)}
-                  />
-                  Automatically generate invoices
-                </label>
-                <label
-                  style={{ display: "flex", gap: 8, alignItems: "center" }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={data.auto_send}
-                    onChange={(e) => set("auto_send", e.target.checked)}
-                  />
-                  Automatically email the invoice to the customer
-                </label>
-              </div>
-            )}
-
-            {step === 5 && (
-              <div>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "center",
-                    marginBottom: 14,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={data.allow_customer_download}
-                    onChange={(e) =>
-                      set("allow_customer_download", e.target.checked)
-                    }
-                  />
-                  Enable customer portal access
-                </label>
-
-                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                  Access method
-                </div>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "flex-start",
-                    marginBottom: 8,
-                  }}
-                >
-                  <input
-                    type="radio"
-                    name="access_method"
-                    checked={data.download_access_method === "secure_link"}
-                    onChange={() =>
-                      set("download_access_method", "secure_link")
-                    }
-                  />
-                  <span>
-                    <div>Secure link via email</div>
-                    <div style={{ fontSize: 12, color: "#888" }}>
-                      Send a secure link to access invoices without account.
+        {/* Task Items list */}
+        <div style={{ display: "flex", flexDirection: "column" }}>
+          {steps.map((s) => {
+            const isStepActive = s.num === activeStep;
+            return (
+              <div key={s.num} style={{ 
+                display: "flex", 
+                gap: "16px", 
+                padding: "20px 0", 
+                borderBottom: s.num === 4 ? "none" : "1px solid #f0f2f4"
+              }}>
+                {/* Left Part: Status Icon */}
+                <div style={{ flexShrink: 0, marginTop: "2px" }}>
+                  {s.completed ? (
+                    <div style={{ 
+                      width: "22px", 
+                      height: "22px", 
+                      borderRadius: "50%", 
+                      background: "#16a34a", 
+                      color: "#fff", 
+                      display: "flex", 
+                      alignItems: "center", 
+                      justifyContent: "center", 
+                      fontSize: "12px",
+                      fontWeight: "bold" 
+                    }}>
+                      ✓
                     </div>
-                  </span>
-                </label>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "flex-start",
-                    marginBottom: 14,
-                  }}
-                >
-                  <input
-                    type="radio"
-                    name="access_method"
-                    checked={data.download_access_method === "customer_account"}
-                    onChange={() =>
-                      set("download_access_method", "customer_account")
-                    }
-                  />
-                  <span>
-                    <div>Customer account (coming soon)</div>
-                    <div style={{ fontSize: 12, color: "#888" }}>
-                      Customers log in to their account to view invoices.
-                    </div>
-                  </span>
-                </label>
-
-                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                  Download permissions
+                  ) : (
+                    <div style={{ 
+                      width: "22px", 
+                      height: "22px", 
+                      borderRadius: "50%", 
+                      border: "2px dashed #919eab", 
+                      boxSizing: "border-box" 
+                    }} />
+                  )}
                 </div>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "center",
-                    marginBottom: 6,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={data.allow_pdf_download}
-                    onChange={(e) =>
-                      set("allow_pdf_download", e.target.checked)
-                    }
-                  />
-                  Allow PDF download
-                </label>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "center",
-                    marginBottom: 6,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={data.allow_csv_download}
-                    onChange={(e) =>
-                      set("allow_csv_download", e.target.checked)
-                    }
-                  />
-                  Allow CSV (line items) download
-                </label>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "center",
-                    marginBottom: 14,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={data.allow_credit_note_download}
-                    onChange={(e) =>
-                      set("allow_credit_note_download", e.target.checked)
-                    }
-                  />
-                  Allow credit note download
-                </label>
 
-                <div style={field}>
-                  <label style={label}>Download link retention period</label>
-                  <select
-                    style={input}
-                    value={data.download_retention_days}
-                    onChange={(e) =>
-                      set("download_retention_days", Number(e.target.value))
-                    }
-                  >
-                    <option value={30}>30 days</option>
-                    <option value={90}>90 days</option>
-                    <option value={365}>1 year</option>
-                    <option value={2555}>7 years</option>
-                  </select>
-                </div>
-              </div>
-            )}
+                {/* Right Part: Content */}
+                <div style={{ flexGrow: 1 }}>
+                  <h3 style={{ 
+                    fontSize: "15px", 
+                    fontWeight: 600, 
+                    color: s.completed ? "#637381" : "#212b36", 
+                    margin: 0,
+                    textDecoration: s.completed ? "line-through" : "none"
+                  }}>
+                    {s.num}. {s.title}
+                  </h3>
 
-            {step === 6 && (
-              <div>
-                <div
-                  style={{
-                    border: "1px solid #e3e3e3",
-                    borderRadius: 8,
-                    padding: 16,
-                    marginBottom: 16,
-                  }}
-                >
-                  <strong>{data.legal_name || "Your store"}</strong>
-                  <div style={{ fontSize: 13, color: "#666" }}>
-                    {[
-                      data.address1,
-                      data.city,
-                      data.province,
-                      data.zip,
-                      data.country,
-                    ]
-                      .filter(Boolean)
-                      .join(", ")}
-                  </div>
-                  {data.tax_id && (
-                    <div style={{ fontSize: 13, color: "#666" }}>
-                      Tax ID: {data.tax_id}
+                  {isStepActive && (
+                    <div style={{ 
+                      marginTop: "8px"
+                    }}>
+                      <p style={{ fontSize: "13px", color: "#637381", margin: 0, lineHeight: "1.5" }}>
+                        {s.description}
+                      </p>
+                      <button
+                        onClick={() => handleStepClick(s.num, s.link)}
+                        style={{
+                          marginTop: "12px",
+                          padding: "8px 16px",
+                          background: "#212b36",
+                          color: "#fff",
+                          border: "none",
+                          borderRadius: "6px",
+                          fontWeight: 600,
+                          fontSize: "13px",
+                          cursor: "pointer",
+                          boxShadow: "0 1px 0 rgba(0,0,0,0.08)"
+                        }}
+                      >
+                        {s.buttonText}
+                      </button>
                     </div>
                   )}
-                  <div style={{ marginTop: 10, fontSize: 13 }}>
-                    Numbers like{" "}
-                    <strong>
-                      {data.invoice_prefix || "INV"}-
-                      {shop.invoice_counter || 1000}
-                    </strong>{" "}
-                    will be generated{" "}
-                    {data.send_trigger === "orders/paid"
-                      ? "when an order is paid"
-                      : data.send_trigger === "orders/create"
-                        ? "when an order is placed"
-                        : "when an order is fulfilled"}
-                    ,
-                    {data.auto_send
-                      ? " and emailed to the customer automatically."
-                      : " and held for manual sending."}
-                  </div>
                 </div>
-                <p style={{ fontSize: 13, color: "#666" }}>
-                  This is everything we'll use to generate your invoices. You
-                  can change all of this later in Settings.
-                </p>
               </div>
-            )}
-          </div>
-        </div>
-
-        {/* Footer */}
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "flex-end",
-            gap: 10,
-            padding: 16,
-            borderTop: "1px solid #eee",
-          }}
-        >
-          {step > 0 && (
-            <button
-              onClick={() => setStep((s) => s - 1)}
-              style={{
-                padding: "8px 16px",
-                border: "1px solid #d3d3d3",
-                borderRadius: 6,
-                background: "#fff",
-                cursor: "pointer",
-              }}
-            >
-              Back
-            </button>
-          )}
-          <button
-            onClick={() => (isLast ? activate() : setStep((s) => s + 1))}
-            disabled={submitting}
-            style={{
-              padding: "8px 18px",
-              border: "none",
-              borderRadius: 6,
-              background: "#16653f",
-              color: "#fff",
-              cursor: "pointer",
-              opacity: submitting ? 0.7 : 1,
-            }}
-          >
-            {isLast ? (submitting ? "Activating…" : "Activate") : "Continue"}
-          </button>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -885,47 +579,81 @@ function TrendIndicator({ current, previous, inverse = false }: { current: numbe
 function InvoicesChart({ chartData }: { chartData: any[] }) {
   const maxVal = Math.max(...chartData.flatMap(d => [d.generated, d.sent, d.failed]), 5);
   
-  const width = 450;
-  const height = 180;
-  const paddingX = 35;
-  const paddingY = 20;
-  const chartHeight = height - paddingY * 2;
-  const chartWidth = width - paddingX * 2;
+  const width = 710;
+  const height = 310;
+  const chartHeight = height - 15 - 25; // 15px top spacing, 25px bottom spacing for X-axis labels
 
-  const getX = (index: number) => paddingX + (index / 4) * chartWidth;
-  const getY = (val: number) => height - paddingY - (val / maxVal) * chartHeight;
+  const getX = (index: number) => (index / 4) * width;
+  const getY = (val: number) => height - 25 - (val / maxVal) * chartHeight;
 
-  const getLinePath = (key: 'generated' | 'sent' | 'failed') => {
-    return chartData.map((d, i) => `${i === 0 ? 'M' : 'L'} ${getX(i)} ${getY(d[key])}`).join(' ');
+  const getCurvePath = (key: 'generated' | 'sent' | 'failed') => {
+    if (chartData.length === 0) return "";
+    let path = `M ${getX(0)} ${getY(chartData[0][key])}`;
+    for (let i = 0; i < chartData.length - 1; i++) {
+      const x0 = getX(i);
+      const y0 = getY(chartData[i][key]);
+      const x1 = getX(i + 1);
+      const y1 = getY(chartData[i + 1][key]);
+      const dx = (x1 - x0) / 3;
+      path += ` C ${x0 + dx} ${y0}, ${x1 - dx} ${y1}, ${x1} ${y1}`;
+    }
+    return path;
+  };
+
+  const getAreaPath = (key: 'generated' | 'sent' | 'failed') => {
+    const curve = getCurvePath(key);
+    if (!curve) return "";
+    const lastIdx = chartData.length - 1;
+    const bottomLimit = height - 25;
+    return `${curve} L ${getX(lastIdx)} ${bottomLimit} L ${getX(0)} ${bottomLimit} Z`;
   };
 
   const gridRatios = [0, 0.25, 0.5, 0.75, 1];
 
   return (
     <div style={{ width: "100%", overflowX: "auto" }}>
-      <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} style={{ overflow: "visible" }}>
+      <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} style={{ display: "block", overflow: "visible" }}>
+        <defs>
+          <linearGradient id="grad-generated" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#14b8a6" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#14b8a6" stopOpacity="0.00" />
+          </linearGradient>
+          <linearGradient id="grad-sent" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#22c55e" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#22c55e" stopOpacity="0.00" />
+          </linearGradient>
+          <linearGradient id="grad-failed" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#ef4444" stopOpacity="0.15" />
+            <stop offset="100%" stopColor="#ef4444" stopOpacity="0.00" />
+          </linearGradient>
+          <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
+            <feDropShadow dx="0" dy="2" stdDeviation="1.5" floodOpacity="0.08" />
+          </filter>
+        </defs>
+
         {/* Grid lines & Y labels */}
         {gridRatios.map((ratio, i) => {
-          const y = height - paddingY - ratio * chartHeight;
+          const y = height - 25 - ratio * chartHeight;
           const val = Math.round(ratio * maxVal);
           return (
             <g key={i}>
               <line 
-                x1={paddingX} 
+                x1={0} 
                 y1={y} 
-                x2={width - 15} 
+                x2={width} 
                 y2={y} 
-                stroke="#f3f4f6" 
+                stroke="#f1f5f9" 
                 strokeWidth="1" 
                 strokeDasharray={ratio === 0 ? "none" : "3 3"} 
               />
               <text 
-                x={paddingX - 8} 
-                y={y + 3} 
-                textAnchor="end" 
-                fontSize="10" 
-                fill="#9ca3af" 
-                fontWeight="500"
+                x={12} 
+                y={y - 6} 
+                textAnchor="start" 
+                fontSize="9" 
+                fill="#94a3b8" 
+                opacity="0.8"
+                fontWeight="600"
               >
                 {val}
               </text>
@@ -933,66 +661,77 @@ function InvoicesChart({ chartData }: { chartData: any[] }) {
           );
         })}
 
-        {/* Generated (Teal) line & dots */}
+        {/* Area gradients under the curves */}
+        <path d={getAreaPath('generated')} fill="url(#grad-generated)" />
+        <path d={getAreaPath('sent')} fill="url(#grad-sent)" />
+        <path d={getAreaPath('failed')} fill="url(#grad-failed)" />
+
+        {/* Generated (Teal) curve line & dots */}
         <path 
-          d={getLinePath('generated')} 
+          d={getCurvePath('generated')} 
           fill="none" 
           stroke="#14b8a6" 
-          strokeWidth="2.5" 
+          strokeWidth="3" 
           strokeLinecap="round" 
           strokeLinejoin="round" 
+          filter="url(#shadow)"
         />
         {chartData.map((d, i) => (
           <circle 
             key={`gen-${i}`} 
             cx={getX(i)} 
             cy={getY(d.generated)} 
-            r="4" 
+            r="4.5" 
             fill="#14b8a6" 
             stroke="#fff" 
             strokeWidth="2" 
+            filter="url(#shadow)"
           />
         ))}
 
-        {/* Sent (Green) line & dots */}
+        {/* Sent (Green) curve line & dots */}
         <path 
-          d={getLinePath('sent')} 
+          d={getCurvePath('sent')} 
           fill="none" 
           stroke="#22c55e" 
-          strokeWidth="2.5" 
+          strokeWidth="3" 
           strokeLinecap="round" 
           strokeLinejoin="round" 
+          filter="url(#shadow)"
         />
         {chartData.map((d, i) => (
           <circle 
             key={`sent-${i}`} 
             cx={getX(i)} 
             cy={getY(d.sent)} 
-            r="4" 
+            r="4.5" 
             fill="#22c55e" 
             stroke="#fff" 
             strokeWidth="2" 
+            filter="url(#shadow)"
           />
         ))}
 
-        {/* Failed (Red) line & dots */}
+        {/* Failed (Red) curve line & dots */}
         <path 
-          d={getLinePath('failed')} 
+          d={getCurvePath('failed')} 
           fill="none" 
           stroke="#ef4444" 
-          strokeWidth="2.5" 
+          strokeWidth="3" 
           strokeLinecap="round" 
           strokeLinejoin="round" 
+          filter="url(#shadow)"
         />
         {chartData.map((d, i) => (
           <circle 
             key={`fail-${i}`} 
             cx={getX(i)} 
             cy={getY(d.failed)} 
-            r="4" 
+            r="4.5" 
             fill="#ef4444" 
             stroke="#fff" 
             strokeWidth="2" 
+            filter="url(#shadow)"
           />
         ))}
 
@@ -1000,12 +739,12 @@ function InvoicesChart({ chartData }: { chartData: any[] }) {
         {chartData.map((d, i) => (
           <text 
             key={`lbl-${i}`} 
-            x={getX(i)} 
-            y={height - 4} 
-            textAnchor="middle" 
-            fontSize="10" 
-            fill="#9ca3af" 
-            fontWeight="500"
+            x={i === 0 ? getX(i) + 12 : i === 4 ? getX(i) - 12 : getX(i)} 
+            y={height - 8} 
+            textAnchor={i === 0 ? "start" : i === 4 ? "end" : "middle"} 
+            fontSize="9.5" 
+            fill="#94a3b8" 
+            fontWeight="600"
           >
             {d.label}
           </text>
@@ -1077,6 +816,26 @@ function ActivityItem({ item }: { item: any }) {
           svg: (
             <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor">
               <path fillRule="evenodd" d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z" clipRule="evenodd" />
+            </svg>
+          )
+        };
+      case "order":
+        return {
+          bg: "#f5f3ff",
+          color: "#7c3aed",
+          svg: (
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor">
+              <path fillRule="evenodd" d="M10 2a4 4 0 00-4 4v1h8V6a4 4 0 00-4-4zm3 5V6a3 3 0 00-6 0v1H3v11a2 2 0 002 2h10a2 2 0 002-2V7h-4z" clipRule="evenodd" />
+            </svg>
+          )
+        };
+      case "pending":
+        return {
+          bg: "#fff7ed",
+          color: "#ea580c",
+          svg: (
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor">
+              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.8 2.8a1 1 0 101.414-1.414L11 9.586V6z" clipRule="evenodd" />
             </svg>
           )
         };
@@ -1155,7 +914,7 @@ function Dashboard({ stats, chartData, recentActivity, currency, smtpConfigured 
       footer: <TrendIndicator current={stats.invoicesSent.current} previous={stats.invoicesSent.previous} />
     },
     {
-      title: "Failed Invoices",
+      title: "Email Failed Invoices",
       value: formatValue(stats.failedInvoices.current),
       footer: <TrendIndicator current={stats.failedInvoices.current} previous={stats.failedInvoices.previous} inverse />
     },
@@ -1164,16 +923,16 @@ function Dashboard({ stats, chartData, recentActivity, currency, smtpConfigured 
       value: formatValue(stats.downloaded.current),
       footer: <TrendIndicator current={stats.downloaded.current} previous={stats.downloaded.previous} />
     },
-    {
-      title: "Validation Warnings",
-      value: formatValue(stats.validationWarnings),
-      footer: <a href="/app/invoices?status=failed" style={{ color: "#1b50c2", fontSize: 13, fontWeight: 600, textDecoration: "none" }}>View details</a>
-    },
-    {
-      title: "Draft Invoices",
-      value: formatValue(stats.draftInvoices),
-      footer: <a href="/app/invoices?status=pending" style={{ color: "#1b50c2", fontSize: 13, fontWeight: 600, textDecoration: "none" }}>View drafts</a>
-    },
+    // {
+    //   title: "Validation Warnings",
+    //   value: formatValue(stats.validationWarnings),
+    //   footer: <a href="/app/invoices?status=failed" style={{ color: "#1b50c2", fontSize: 13, fontWeight: 600, textDecoration: "none" }}>View details</a>
+    // },
+    // {
+    //   title: "Draft Invoices",
+    //   value: formatValue(stats.draftInvoices),
+    //   footer: <a href="/app/invoices?status=pending" style={{ color: "#1b50c2", fontSize: 13, fontWeight: 600, textDecoration: "none" }}>View drafts</a>
+    // },
     {
       title: "Total Revenue (Invoiced)",
       value: formatValue(stats.totalRevenue.current, true),
@@ -1201,6 +960,10 @@ function Dashboard({ stats, chartData, recentActivity, currency, smtpConfigured 
         @keyframes spin {
           from { transform: rotate(0deg); }
           to { transform: rotate(360deg); }
+        }
+        .chart-card-hover:hover {
+          transform: translateY(-0px);
+          box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.04), 0 4px 6px -2px rgba(0, 0, 0, 0.02), 0 0 0 1px rgba(0,0,0,0.01) !important;
         }
       `}</style>
 
@@ -1238,9 +1001,9 @@ function Dashboard({ stats, chartData, recentActivity, currency, smtpConfigured 
           fontSize: 13,
           fontWeight: 500
         }}>
-          {syncFetcher.data.totalSeen === 0
+          {(syncFetcher.data as any).totalSeen === 0
             ? "Sync ran successfully but found 0 new orders in Shopify."
-            : `Successfully synced ${syncFetcher.data.totalSeen} orders (${syncFetcher.data.totalInserted} new).`}
+            : `Successfully synced ${(syncFetcher.data as any).totalSeen} orders (${(syncFetcher.data as any).totalInserted} new).`}
         </div>
       )}
 
@@ -1397,125 +1160,104 @@ function Dashboard({ stats, chartData, recentActivity, currency, smtpConfigured 
         ))}
       </div>
 
-      {/* Bottom Section: Chart and Recent Activity */}
-      <div style={{
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(350px, 1fr))",
-        gap: 24
-      }}>
+      {/* Bottom Section: Chart */}
+      <div style={{ marginTop: 24 }}>
         {/* Chart Card */}
         <div style={{
-          background: "#fff",
+          background: "#ffffff",
           border: "1px solid #e5e7eb",
-          borderRadius: 12,
-          padding: 24,
-          boxShadow: "0 1px 3px 0 rgba(0,0,0,0.05)"
-        }}>
+          borderRadius: 16,
+          padding: "24px 28px",
+          boxShadow: "0 4px 6px -1px rgba(0,0,0,0.02), 0 2px 4px -1px rgba(0,0,0,0.02), 0 0 0 1px rgba(0,0,0,0.01)",
+          transition: "transform 0.2s ease, box-shadow 0.2s ease",
+        }} className="chart-card-hover">
           <div style={{
             display: "flex",
             justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: 20
+            alignItems: "flex-start",
+            marginBottom: 24,
+            flexWrap: "wrap",
+            gap: 12
           }}>
-            <h3 style={{
-              fontSize: 15,
-              fontWeight: 600,
-              color: "#111827",
-              margin: 0
-            }}>
-              Invoices Over Time
-            </h3>
+            <div>
+              <h3 style={{
+                fontSize: 16,
+                fontWeight: 600,
+                color: "#111827",
+                margin: "0 0 4px 0"
+              }}>
+                Invoices Over Time
+              </h3>
+              <p style={{
+                fontSize: 12,
+                color: "#6b7280",
+                margin: 0
+              }}>
+                Daily volume of generated, sent, and failed documents.
+              </p>
+            </div>
 
-            {/* Legend */}
+            {/* Legend Pills */}
             <div style={{
               display: "flex",
-              gap: 12,
+              gap: 8,
               alignItems: "center"
             }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 600, color: "#4b5563" }}>
-                <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#14b8a6", display: "inline-block" }} />
+              <div style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11,
+                fontWeight: 600,
+                color: "#0f766e",
+                background: "#f0fdfa",
+                padding: "4px 10px",
+                borderRadius: 9999,
+                border: "1px solid #ccfbf1"
+              }}>
+                <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#14b8a6", display: "inline-block" }} />
                 Generated
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 600, color: "#4b5563" }}>
-                <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#22c55e", display: "inline-block" }} />
+              <div style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11,
+                fontWeight: 600,
+                color: "#15803d",
+                background: "#f0fdf4",
+                padding: "4px 10px",
+                borderRadius: 9999,
+                border: "1px solid #dcfce7"
+              }}>
+                <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#22c55e", display: "inline-block" }} />
                 Sent
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 600, color: "#4b5563" }}>
-                <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#ef4444", display: "inline-block" }} />
+              <div style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11,
+                fontWeight: 600,
+                color: "#b91c1c",
+                background: "#fef2f2",
+                padding: "4px 10px",
+                borderRadius: 9999,
+                border: "1px solid #fee2e2"
+              }}>
+                <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#ef4444", display: "inline-block" }} />
                 Failed
               </div>
             </div>
           </div>
 
-          <InvoicesChart chartData={chartData} />
-        </div>
-
-        {/* Recent Activity Card */}
-        <div style={{
-          background: "#fff",
-          border: "1px solid #e5e7eb",
-          borderRadius: 12,
-          padding: 24,
-          boxShadow: "0 1px 3px 0 rgba(0,0,0,0.05)",
-          display: "flex",
-          flexDirection: "column",
-          justifyContent: "space-between"
-        }}>
-          <div>
-            <h3 style={{
-              fontSize: 15,
-              fontWeight: 600,
-              color: "#111827",
-              margin: 0,
-              marginBottom: 16
-            }}>
-              Recent Activity
-            </h3>
-
-            {recentActivity.length === 0 ? (
-              <div style={{
-                padding: "36px 0",
-                textAlign: "center",
-                color: "#9ca3af",
-                fontSize: 13,
-                fontWeight: 500
-              }}>
-                No recent activity. Synchronize orders to populate.
-              </div>
-            ) : (
-              <div style={{ position: "relative" }}>
-                {/* Connecting timeline line */}
-                <div style={{
-                  position: "absolute",
-                  left: 16,
-                  top: 20,
-                  bottom: 20,
-                  width: 2,
-                  background: "#f3f4f6",
-                  zIndex: 0
-                }} />
-
-                {recentActivity.map((act: any) => (
-                  <ActivityItem key={act.id} item={act} />
-                ))}
-              </div>
-            )}
-          </div>
-
           <div style={{
-            borderTop: "1px solid #f3f4f6",
-            paddingTop: 16,
-            marginTop: 12
+            margin: "0 -28px -24px -28px",
+            overflow: "hidden",
+            borderBottomLeftRadius: 16,
+            borderBottomRightRadius: 16,
           }}>
-            <a href="/app/invoices" style={{
-              fontSize: 13,
-              fontWeight: 600,
-              color: "#1b50c2",
-              textDecoration: "none",
-              display: "inline-block"
-            }}>
-              View all activity
-            </a>
+            <InvoicesChart chartData={chartData} />
           </div>
         </div>
       </div>

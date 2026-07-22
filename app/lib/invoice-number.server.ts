@@ -1,23 +1,37 @@
 import { Shop } from "./models.server";
 
-/**
- * Atomically reserves and returns the next invoice number for a shop.
- *
- * Uses Mongo's atomic $inc on findOneAndUpdate so concurrent webhook
- * deliveries (e.g. duplicate Shopify webhooks firing at the same time)
- * can never be assigned the same number — satisfies PRD 2.4:
- * "Concurrent invoice generation cannot create duplicate numbers."
- */
 export async function nextInvoiceNumber(
   shopDomain: string,
   prefixOverride?: string,
 ): Promise<string> {
+  return nextDocumentNumber(shopDomain, "invoice");
+}
+
+export async function nextDocumentNumber(
+  shopDomain: string,
+  type: "invoice" | "packing_slip" | "credit_note",
+): Promise<string> {
+  const counterField = type === "invoice"
+    ? "invoice_counter"
+    : type === "packing_slip"
+    ? "packing_slip_counter"
+    : "credit_note_counter";
+
+  const prefixField = type === "invoice"
+    ? "invoice_prefix"
+    : type === "packing_slip"
+    ? "packing_slip_prefix"
+    : "credit_note_prefix";
+
+  const defaultPrefix = type === "invoice" ? "INV" : type === "packing_slip" ? "PS" : "CN";
+
   const shop = await Shop.findOneAndUpdate(
     { shop_domain: shopDomain },
-    { $inc: { invoice_counter: 1 } },
+    { $inc: { [counterField]: 1 } },
     { new: true, upsert: true },
   );
 
-  const prefix = prefixOverride || shop.invoice_prefix || "INV";
-  return `${prefix}-${shop.invoice_counter}`;
+  const prefix = shop[prefixField] || defaultPrefix;
+  const separator = prefix.endsWith("-") ? "" : "-";
+  return `${prefix}${separator}${shop[counterField]}`;
 }

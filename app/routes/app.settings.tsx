@@ -6,15 +6,16 @@ import { useState, useEffect } from "react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import { connectMongo } from "../lib/mongodb.server";
-import { Shop, ShopSettings } from "../lib/models.server";
+import { Shop, ShopSettings, Invoice, AuditLog } from "../lib/models.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
   await connectMongo();
 
-  const [shop, settings] = await Promise.all([
+  const [shop, settings, auditLogs] = await Promise.all([
     Shop.findOne({ shop_domain: session.shop }).lean<any>(),
     ShopSettings.findOne({ shop_domain: session.shop }).lean<any>(),
+    AuditLog.find({ shop_domain: session.shop }).sort({ timestamp: -1 }).lean<any>(),
   ]);
 
   const missingRequired = !shop?.legal_name || !shop?.address1 || !shop?.country;
@@ -22,6 +23,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   return {
     shop: JSON.parse(JSON.stringify(shop ?? {})),
     settings: JSON.parse(JSON.stringify(settings ?? {})),
+    auditLogs: JSON.parse(JSON.stringify(auditLogs ?? [])),
     missingRequired,
     smtpConfigured: Boolean(process.env.SMTP_HOST),
   };
@@ -76,17 +78,93 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (section === "general") {
+    const oldShop = await Shop.findOne({ shop_domain: session.shop });
+    const oldPrefix = oldShop?.invoice_prefix || "INV";
+    const newPrefix = form.get("invoice_prefix") || "INV";
+
+    const oldInvoiceCounter = oldShop?.invoice_counter ?? 1000;
+    const oldPackingSlipCounter = oldShop?.packing_slip_counter ?? 1000;
+    const oldCreditNoteCounter = oldShop?.credit_note_counter ?? 1000;
+
+    const newInvoiceCounter = Number(form.get("invoice_counter") || 1000);
+    const newPackingSlipCounter = Number(form.get("packing_slip_counter") || 1000);
+    const newCreditNoteCounter = Number(form.get("credit_note_counter") || 1000);
+
+    const hasCounterOverride =
+      newInvoiceCounter !== oldInvoiceCounter ||
+      newPackingSlipCounter !== oldPackingSlipCounter ||
+      newCreditNoteCounter !== oldCreditNoteCounter;
+
+    const userName = form.get("override_user") as string;
+    const reason = form.get("override_reason") as string;
+
+    if (hasCounterOverride && (!userName || !reason)) {
+      return { 
+        ok: false, 
+        section, 
+        error: "Name and Reason are required when manually overriding sequence counters." 
+      };
+    }
+
+    // Save changes to Shop document
     const updatedShop = await Shop.findOneAndUpdate(
       { shop_domain: session.shop },
       {
         $set: {
-          invoice_prefix: form.get("invoice_prefix") || "INV",
+          invoice_prefix: newPrefix,
+          invoice_counter: newInvoiceCounter,
+          packing_slip_prefix: form.get("packing_slip_prefix") || "PS",
+          packing_slip_counter: newPackingSlipCounter,
+          credit_note_prefix: form.get("credit_note_prefix") || "CN",
+          credit_note_counter: newCreditNoteCounter,
           currency: form.get("currency"),
           language: form.get("language") || "en",
         },
       },
       { upsert: true, new: true }
     );
+
+    // Write audit logs if counters were overridden
+    if (hasCounterOverride) {
+      if (newInvoiceCounter !== oldInvoiceCounter) {
+        await AuditLog.create({
+          shop_domain: session.shop,
+          user: userName,
+          action: "manual_numbering_override",
+          document_type: "invoice",
+          field_changed: "counter",
+          old_value: String(oldInvoiceCounter),
+          new_value: String(newInvoiceCounter),
+          reason,
+        });
+      }
+
+      if (newPackingSlipCounter !== oldPackingSlipCounter) {
+        await AuditLog.create({
+          shop_domain: session.shop,
+          user: userName,
+          action: "manual_numbering_override",
+          document_type: "packing_slip",
+          field_changed: "counter",
+          old_value: String(oldPackingSlipCounter),
+          new_value: String(newPackingSlipCounter),
+          reason,
+        });
+      }
+
+      if (newCreditNoteCounter !== oldCreditNoteCounter) {
+        await AuditLog.create({
+          shop_domain: session.shop,
+          user: userName,
+          action: "manual_numbering_override",
+          document_type: "credit_note",
+          field_changed: "counter",
+          old_value: String(oldCreditNoteCounter),
+          new_value: String(newCreditNoteCounter),
+          reason,
+        });
+      }
+    }
 
     const updatedSettings = await ShopSettings.findOneAndUpdate(
       { shop_domain: session.shop },
@@ -96,16 +174,50 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           allow_pdf_download: form.get("allow_pdf_download") === "true",
           allow_csv_download: form.get("allow_csv_download") === "true",
           allow_credit_note_download: form.get("allow_credit_note_download") === "true",
+          allow_packing_slip_download: form.get("allow_packing_slip_download") === "true",
+          allow_draft_order_download: form.get("allow_draft_order_download") === "true",
           download_retention_days: Number(form.get("download_retention_days")) || 30,
         },
       },
       { upsert: true, new: true }
     );
 
+    const updateInvoices = updatedSettings?.update_invoices_on_change !== false;
+    const separator = newPrefix.endsWith("-") ? "" : "-";
+    const prefixWithSeparator = `${newPrefix}${separator}`;
+
+    console.log("[DEBUG] prefix sync checks:", {
+      newPrefix,
+      prefixWithSeparator,
+      updateInvoices,
+      shopDomain: session.shop
+    });
+
+    if (updateInvoices) {
+      const invoices = await Invoice.find({ shop_domain: session.shop });
+      console.log(`[DEBUG] scanning ${invoices.length} invoices for prefix alignment`);
+
+      for (const inv of invoices) {
+        if (!inv.invoice_number.startsWith(prefixWithSeparator)) {
+          const match = inv.invoice_number.match(/\d+$/);
+          console.log(`[DEBUG] prefix mismatch on invoice: ${inv.invoice_number}, match:`, match);
+          if (match) {
+            const counter = match[0];
+            const newNumber = `${newPrefix}${separator}${counter}`;
+            const updateResult = await Invoice.updateOne(
+              { _id: inv._id },
+              { $set: { invoice_number: newNumber, pdf_data: null } }
+            );
+            console.log(`[DEBUG] invoice ID ${inv._id} synced prefix to: ${newNumber}, result:`, updateResult);
+          }
+        }
+      }
+    }
+
     return { 
       ok: true, 
       section, 
-      message: "General settings saved!", 
+      message: "General settings saved successfully!", 
       shop: JSON.parse(JSON.stringify(updatedShop)),
       settings: JSON.parse(JSON.stringify(updatedSettings)) 
     };
@@ -281,6 +393,28 @@ export default function Settings() {
   const [isEditingDraftOrder, setIsEditingDraftOrder] = useState(false);
   const [isEditingQuotation, setIsEditingQuotation] = useState(false);
 
+  const [logoUrlInput, setLogoUrlInput] = useState(shop.logo_url || "");
+
+  // Sync logo input state when edit starts or logo changes
+  useEffect(() => {
+    if (isEditingLogo) {
+      setLogoUrlInput(shop.logo_url || "");
+    }
+  }, [isEditingLogo, shop.logo_url]);
+
+  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        if (event.target?.result) {
+          setLogoUrlInput(event.target.result as string);
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
   // Synchronize state updates when action succeeds
   useEffect(() => {
     if (fetcher.data && fetcher.state === "idle") {
@@ -318,7 +452,7 @@ export default function Settings() {
     }
   }, [upgradeFetcher.data, upgradeFetcher.state]);
 
-  const isPremium = shop.plan === "premium";
+  const isPremium = shop.plan && shop.plan !== "free";
 
   const renderActiveTabContent = () => {
     switch (activeTab) {
@@ -368,16 +502,48 @@ export default function Settings() {
                   <input type="hidden" name="email" value={shop.email || ""} />
                   <input type="hidden" name="timezone" value={shop.timezone || ""} />
 
-                  <div className="form-group">
-                    <label>Logo URL</label>
-                    <input 
-                      type="text" 
-                      name="logo_url" 
-                      defaultValue={shop.logo_url || ""} 
-                      placeholder="https://cdn.shopify.com/files/...png" 
-                      className="input-text" 
-                    />
-                    <span className="help-text">Paste a hosted image URL — e.g. from Shopify Files.</span>
+                  <div className="form-group" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                    <div style={{ display: "flex", gap: "15px", alignItems: "center", marginBottom: "8px" }}>
+                      {logoUrlInput ? (
+                        <img src={logoUrlInput} alt="Logo preview" style={{ maxWidth: "80px", maxHeight: "80px", borderRadius: "4px", border: "1px solid #e5e7eb", objectFit: "contain" }} />
+                      ) : (
+                        <div style={{ width: "80px", height: "80px", background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "center", borderRadius: "4px", border: "1px solid #e5e7eb", color: "#9ca3af", fontSize: "12px", fontWeight: "bold" }}>LOGO</div>
+                      )}
+                      <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
+                        <label style={{ display: "inline-block", padding: "6px 12px", background: "#008060", color: "#ffffff", borderRadius: "4px", cursor: "pointer", fontSize: "13px", fontWeight: "600", textAlign: "center" }}>
+                          Choose file
+                          <input 
+                            type="file" 
+                            accept="image/*" 
+                            onChange={handleLogoFileChange} 
+                            style={{ display: "none" }} 
+                          />
+                        </label>
+                        {logoUrlInput && (
+                          <button 
+                            type="button" 
+                            onClick={() => setLogoUrlInput("")} 
+                            style={{ padding: "4px 8px", background: "transparent", color: "#ef4444", border: "none", cursor: "pointer", fontSize: "12px", textDecoration: "underline", textAlign: "left" }}
+                          >
+                            Remove Logo
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label style={{ display: "block", marginBottom: "4px", fontSize: "13px", fontWeight: "500" }}>Logo URL (Or Paste URL)</label>
+                      <input 
+                        type="text" 
+                        name="logo_url" 
+                        value={logoUrlInput} 
+                        onChange={(e) => setLogoUrlInput(e.target.value)} 
+                        placeholder="https://cdn.shopify.com/files/...png" 
+                        className="input-text" 
+                        style={{ width: "100%", padding: "8px", border: "1px solid #d1d5db", borderRadius: "4px" }}
+                      />
+                      <span className="help-text">You can upload an image from your computer, or paste a hosted image URL.</span>
+                    </div>
                   </div>
                 </fetcher.Form>
               )}
@@ -604,7 +770,7 @@ export default function Settings() {
                   <div>
                     <h4 style={{ fontWeight: 600, color: "#0369a1", fontSize: "14px", margin: "0 0 4px" }}>Upgrade to unlock this feature</h4>
                     <p style={{ color: "#075985", fontSize: "13px", margin: 0 }}>
-                      This feature is only available in the <span className="badge-premium" style={{ margin: "0 4px", background: "#bae6fd", color: "#0369a1" }}>★ Premium</span> or <strong>higher</strong> plan. You can start a <strong>14-day free trial</strong> or <strong>upgrade your plan</strong> to try it out.
+                      This feature is only available in the <span className="badge-premium" style={{ margin: "0 4px", background: "#bae6fd", color: "#0369a1" }}>★ Pro</span> or <strong>higher</strong> plan. You can start a <strong>14-day free trial</strong> or <strong>upgrade your plan</strong> to try it out.
                     </p>
                   </div>
                 </div>
@@ -892,7 +1058,7 @@ export default function Settings() {
                   <div>
                     <h4 style={{ fontWeight: 600, color: "#0369a1", fontSize: "14px", margin: "0 0 4px" }}>Upgrade to unlock this feature</h4>
                     <p style={{ color: "#075985", fontSize: "13px", margin: 0 }}>
-                      This feature is only available in the <span className="badge-premium" style={{ margin: "0 4px", background: "#bae6fd", color: "#0369a1" }}>★ Premium</span> or <strong>higher</strong> plan. You can start a <strong>14-day free trial</strong> or <strong>upgrade your plan</strong> to try it out.
+                      This feature is only available in the <span className="badge-premium" style={{ margin: "0 4px", background: "#bae6fd", color: "#0369a1" }}>★ Pro</span> or <strong>higher</strong> plan. You can start a <strong>14-day free trial</strong> or <strong>upgrade your plan</strong> to try it out.
                     </p>
                   </div>
                 </div>
@@ -1056,7 +1222,7 @@ export default function Settings() {
               <div className="card-header">
                 <h2 style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span>Draft Order Create</span>
-                  <span className="badge-premium">★ Premium</span>
+                  <span className="badge-premium">★ Pro</span>
                 </h2>
                 <button 
                   className={`btn-action ${settings.draft_order_create_enabled && isPremium ? "btn-secondary" : "btn-primary"}`}
@@ -1112,7 +1278,7 @@ export default function Settings() {
               <div className="card-header">
                 <h2 style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span>Quotation Create</span>
-                  <span className="badge-premium">★ Premium</span>
+                  <span className="badge-premium">★ Pro</span>
                 </h2>
                 <button 
                   className={`btn-action ${settings.quotation_create_enabled && isPremium ? "btn-secondary" : "btn-primary"}`}
@@ -1157,10 +1323,145 @@ export default function Settings() {
             <fetcher.Form method="post" id="general-form">
               <input type="hidden" name="section" value="general" />
               <div className="edit-form-grid">
-                <div className="form-group">
-                  <label>Invoice prefix</label>
-                  <input type="text" name="invoice_prefix" defaultValue={shop.invoice_prefix || "INV"} className="input-text" />
-                  <span className="help-text">Example: INV → INV-1000</span>
+                <div className="form-group" style={{ gridColumn: "span 2" }}>
+                  <h3 style={{ fontSize: "14px", fontWeight: 600, color: "#111827", margin: "10px 0 14px" }}>
+                    Document Numbering & Sequences
+                  </h3>
+                  
+                  <div style={{ display: "flex", flexDirection: "column", gap: "16px", marginBottom: "16px" }}>
+                    {/* Invoices */}
+                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                      <span style={{ fontSize: "12.5px", fontWeight: 600, color: "#374151" }}>Invoice Sequence</span>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                        <div>
+                          <label className="form-label" style={{ fontSize: "11px", fontWeight: 500, color: "#6b7280", display: "block", marginBottom: "3px" }}>Prefix</label>
+                          <input type="text" name="invoice_prefix" defaultValue={shop.invoice_prefix || "INV"} className="input-text" />
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: "11px", fontWeight: 500, color: "#6b7280", display: "block", marginBottom: "3px" }}>Next Number</label>
+                          <input type="number" name="invoice_counter" defaultValue={shop.invoice_counter || 1000} className="input-text" />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Packing Slips */}
+                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                      <span style={{ fontSize: "12.5px", fontWeight: 600, color: "#374151" }}>Packing Slip Sequence</span>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                        <div>
+                          <label className="form-label" style={{ fontSize: "11px", fontWeight: 500, color: "#6b7280", display: "block", marginBottom: "3px" }}>Prefix</label>
+                          <input type="text" name="packing_slip_prefix" defaultValue={shop.packing_slip_prefix || "PS"} className="input-text" />
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: "11px", fontWeight: 500, color: "#6b7280", display: "block", marginBottom: "3px" }}>Next Number</label>
+                          <input type="number" name="packing_slip_counter" defaultValue={shop.packing_slip_counter || 1000} className="input-text" />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Credit Notes */}
+                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                      <span style={{ fontSize: "12.5px", fontWeight: 600, color: "#374151" }}>Credit Note Sequence</span>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                        <div>
+                          <label className="form-label" style={{ fontSize: "11px", fontWeight: 500, color: "#6b7280", display: "block", marginBottom: "3px" }}>Prefix</label>
+                          <input type="text" name="credit_note_prefix" defaultValue={shop.credit_note_prefix || "CN"} className="input-text" />
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: "11px", fontWeight: 500, color: "#6b7280", display: "block", marginBottom: "3px" }}>Next Number</label>
+                          <input type="number" name="credit_note_counter" defaultValue={shop.credit_note_counter || 1000} className="input-text" />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Override Trail Validation Fields */}
+                  <div style={{ 
+                    background: "#f9fafb", 
+                    border: "1px dashed #d1d5db", 
+                    borderRadius: "8px", 
+                    padding: "16px",
+                    marginTop: "16px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "12px"
+                  }}>
+                    <span style={{ fontSize: "13px", fontWeight: 600, color: "#374151" }}>
+                      ⚠️ Sequence Counter Override Verification
+                    </span>
+                    <p style={{ fontSize: "12px", color: "#6b7280", margin: 0 }}>
+                      If you are manually changing the "Next Number" values, you must provide your name and a justification for the audit trail.
+                    </p>
+                    <div style={{ display: "flex", gap: "16px" }}>
+                      <div style={{ flex: 1 }}>
+                        <label style={{ fontSize: "12px", fontWeight: 500, color: "#4b5563", display: "block", marginBottom: "4px" }}>Your Name / Email</label>
+                        <input type="text" name="override_user" placeholder="e.g. John Doe (john@store.com)" className="input-text" style={{ padding: "6px 10px", fontSize: "13px" }} />
+                      </div>
+                      <div style={{ flex: 2 }}>
+                        <label style={{ fontSize: "12px", fontWeight: 500, color: "#4b5563", display: "block", marginBottom: "4px" }}>Reason for Change</label>
+                        <input type="text" name="override_reason" placeholder="e.g. Accounting reset for fiscal year" className="input-text" style={{ padding: "6px 10px", fontSize: "13px" }} />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Audit Log History */}
+                  {data.auditLogs && data.auditLogs.length > 0 && (
+                    <div style={{ marginTop: "24px" }}>
+                      <h4 style={{ fontSize: "12px", fontWeight: 600, color: "#4b5563", marginBottom: "8px", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                        Numbering Audit Logs History
+                      </h4>
+                      <div style={{ 
+                        border: "1px solid #e5e7eb", 
+                        borderRadius: "8px", 
+                        overflow: "hidden",
+                        fontSize: "12px"
+                      }}>
+                        <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+                          <thead>
+                            <tr style={{ background: "#f9fafb", borderBottom: "1px solid #e5e7eb" }}>
+                              <th style={{ padding: "10px 14px", fontWeight: 600, color: "#4b5563" }}>Date & Time</th>
+                              <th style={{ padding: "10px 14px", fontWeight: 600, color: "#4b5563" }}>User</th>
+                              <th style={{ padding: "10px 14px", fontWeight: 600, color: "#4b5563" }}>Document</th>
+                              <th style={{ padding: "10px 14px", fontWeight: 600, color: "#4b5563" }}>Change</th>
+                              <th style={{ padding: "10px 14px", fontWeight: 600, color: "#4b5563" }}>Reason</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {data.auditLogs.map((log: any) => (
+                              <tr key={log._id} style={{ borderBottom: "1px solid #f3f4f6" }}>
+                                <td style={{ padding: "10px 14px", color: "#374151" }}>
+                                  {new Date(log.timestamp).toLocaleString()}
+                                </td>
+                                <td style={{ padding: "10px 14px", color: "#374151", fontWeight: 500 }}>
+                                  {log.user}
+                                </td>
+                                <td style={{ padding: "10px 14px", color: "#374151" }}>
+                                  <span style={{ 
+                                    display: "inline-block", 
+                                    padding: "2px 6px", 
+                                    borderRadius: "4px", 
+                                    background: log.document_type === "invoice" ? "#e0f2fe" : log.document_type === "packing_slip" ? "#fef3c7" : "#fee2e2",
+                                    color: log.document_type === "invoice" ? "#0369a1" : log.document_type === "packing_slip" ? "#b45309" : "#b91c1c",
+                                    fontWeight: 600,
+                                    fontSize: "10.5px",
+                                    textTransform: "capitalize"
+                                  }}>
+                                    {log.document_type.replace("_", " ")}
+                                  </span>
+                                </td>
+                                <td style={{ padding: "10px 14px", color: "#374151" }}>
+                                  {log.old_value} → <span style={{ fontWeight: 600, color: "#16a34a" }}>{log.new_value}</span>
+                                </td>
+                                <td style={{ padding: "10px 14px", color: "#6b7280" }}>
+                                  {log.reason}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div className="form-group">
                   <label>Default Currency</label>
@@ -1182,7 +1483,7 @@ export default function Settings() {
                     Customer portal & secure downloads
                   </h3>
                   
-                  <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px 24px", marginTop: "4px" }}>
                     <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
                       <input 
                         type="checkbox" 
@@ -1191,7 +1492,7 @@ export default function Settings() {
                         defaultChecked={settings.allow_customer_download !== false} 
                         style={{ width: "15px", height: "15px" }}
                       />
-                      <span style={{ fontSize: "13px" }}>Allow customers to download invoices via secure link</span>
+                      <span style={{ fontSize: "13px" }}>Allow secure link portal access</span>
                     </label>
                     
                     <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
@@ -1225,6 +1526,28 @@ export default function Settings() {
                         style={{ width: "15px", height: "15px" }}
                       />
                       <span style={{ fontSize: "13px" }}>Allow credit note download</span>
+                    </label>
+
+                    <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
+                      <input 
+                        type="checkbox" 
+                        name="allow_packing_slip_download" 
+                        value="true" 
+                        defaultChecked={settings.allow_packing_slip_download !== false} 
+                        style={{ width: "15px", height: "15px" }}
+                      />
+                      <span style={{ fontSize: "13px" }}>Allow packing slip download</span>
+                    </label>
+
+                    <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
+                      <input 
+                        type="checkbox" 
+                        name="allow_draft_order_download" 
+                        value="true" 
+                        defaultChecked={settings.allow_draft_order_download !== false} 
+                        style={{ width: "15px", height: "15px" }}
+                      />
+                      <span style={{ fontSize: "13px" }}>Allow draft order download</span>
                     </label>
                   </div>
                 </div>
@@ -1310,44 +1633,87 @@ export default function Settings() {
             <button className="modal-close-btn" onClick={() => setShowUpgradeModal(false)}>×</button>
             <div className="modal-header">
               <div className="modal-spark-icon"><SparklesIcon /></div>
-              <h2>Upgrade to Premium Plan</h2>
-              <p>Unlock advanced automated workflows, integrations, and branding customizations.</p>
+              <h2>Select Subscription Plan</h2>
+              <p>Choose the plan that fits your business volume and requirement needs.</p>
             </div>
             <div className="modal-grid">
-              <div className={`pricing-tier free ${!isPremium ? "active-tier" : ""}`}>
+              {/* Free Plan */}
+              <div className={`pricing-tier free ${(!shop.plan || shop.plan === "free") ? "active-tier" : ""}`}>
                 <h3>Free Plan</h3>
-                <div className="price">$0<span>/mo</span></div>
+                <p style={{ fontSize: "11px", color: "#6b7280", marginTop: "-8px", marginBottom: "12px", minHeight: "32px" }}>For starters testing out their invoices</p>
+                <div className="price">$0<span>/ month</span></div>
                 <ul className="tier-features">
-                  <li>Basic Invoice generation</li>
-                  <li>Single template design</li>
-                  <li>Manual PDF download</li>
-                </ul>
-                <button className="btn-upgrade-action current" disabled>
-                  {!isPremium ? "Current Plan" : "Free Tier"}
-                </button>
-              </div>
-              <div className={`pricing-tier premium ${isPremium ? "active-tier" : ""}`}>
-                <div className="popular-badge">Most Popular</div>
-                <h3>Premium Plan</h3>
-                <div className="price">$9.99<span>/mo</span></div>
-                <ul className="tier-features">
-                  <li>Custom SMTP email sending</li>
-                  <li>Auto-backup to Google Drive</li>
-                  <li>Online Store draft order & quote buttons</li>
-                  <li>Premium invoice templates</li>
-                  <li>Priority customer support</li>
+                  <li>Up to 20 invoices / month</li>
+                  <li>Standard PDF template</li>
+                  <li>Manual downloads</li>
                 </ul>
                 <upgradeFetcher.Form method="post">
                   <input type="hidden" name="section" value="upgrade_plan" />
-                  <input type="hidden" name="plan" value="premium" />
+                  <input type="hidden" name="plan" value="free" />
                   <button 
                     type="submit" 
-                    className="btn-upgrade-action premium-btn"
+                    className="btn-upgrade-action"
+                    disabled={!shop.plan || shop.plan === "free"}
                     onClick={() => {
                       setTimeout(() => setShowUpgradeModal(false), 200);
                     }}
                   >
-                    {isPremium ? "Active Plan" : "Start 14-day Free Trial"}
+                    {(!shop.plan || shop.plan === "free") ? "Active Plan" : "Downgrade to Free"}
+                  </button>
+                </upgradeFetcher.Form>
+              </div>
+
+              {/* Pro Plan */}
+              <div className={`pricing-tier pro ${shop.plan === "pro" ? "active-tier" : ""}`}>
+                <div className="popular-badge">POPULAR</div>
+                <h3>Pro Plan</h3>
+                <p style={{ fontSize: "11px", color: "#6b7280", marginTop: "-8px", marginBottom: "12px", minHeight: "32px" }}>For growing brands seeking workflow speed</p>
+                <div className="price">$9<span>/ month</span></div>
+                <ul className="tier-features">
+                  <li>Up to 100 invoices / month</li>
+                  <li>Premium invoice templates</li>
+                  <li>Automated email delivery</li>
+                  <li>Priority 24/7 Support</li>
+                </ul>
+                <upgradeFetcher.Form method="post">
+                  <input type="hidden" name="section" value="upgrade_plan" />
+                  <input type="hidden" name="plan" value="pro" />
+                  <button 
+                    type="submit" 
+                    className="btn-upgrade-action premium-btn"
+                    disabled={shop.plan === "pro"}
+                    onClick={() => {
+                      setTimeout(() => setShowUpgradeModal(false), 200);
+                    }}
+                  >
+                    {shop.plan === "pro" ? "Active Plan" : "Upgrade to Pro"}
+                  </button>
+                </upgradeFetcher.Form>
+              </div>
+
+              {/* Elite Plan */}
+              <div className={`pricing-tier elite ${shop.plan === "elite" ? "active-tier" : ""}`}>
+                <h3>Elite Plan</h3>
+                <p style={{ fontSize: "11px", color: "#6b7280", marginTop: "-8px", marginBottom: "12px", minHeight: "32px" }}>For high volume merchants requiring scale</p>
+                <div className="price">$29<span>/ month</span></div>
+                <ul className="tier-features">
+                  <li>Up to 500 invoices / month</li>
+                  <li>All invoice template styles</li>
+                  <li>Full Automation & Webhook rules</li>
+                  <li>Dedicated support line</li>
+                </ul>
+                <upgradeFetcher.Form method="post">
+                  <input type="hidden" name="section" value="upgrade_plan" />
+                  <input type="hidden" name="plan" value="elite" />
+                  <button 
+                    type="submit" 
+                    className="btn-upgrade-action premium-btn"
+                    disabled={shop.plan === "elite"}
+                    onClick={() => {
+                      setTimeout(() => setShowUpgradeModal(false), 200);
+                    }}
+                  >
+                    {shop.plan === "elite" ? "Active Plan" : "Upgrade to Elite"}
                   </button>
                 </upgradeFetcher.Form>
               </div>
@@ -1848,8 +2214,8 @@ const cssStyles = `
   .modal-card {
     background: #ffffff;
     border-radius: 16px;
-    width: 650px;
-    max-width: 90%;
+    width: 960px;
+    max-width: 95%;
     padding: 32px;
     box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
     position: relative;
@@ -1905,8 +2271,20 @@ const cssStyles = `
 
   .modal-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 20px;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+
+  @media (max-width: 900px) {
+    .modal-grid {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+
+  @media (max-width: 500px) {
+    .modal-grid {
+      grid-template-columns: 1fr;
+    }
   }
 
   .pricing-tier {
@@ -1979,7 +2357,11 @@ const cssStyles = `
     cursor: not-allowed;
   }
 
-  .pricing-tier.premium {
+  .pricing-tier.pro, .pricing-tier.elite {
+    border-color: #e5e7eb;
+  }
+
+  .pricing-tier.pro {
     border-color: #008060;
     background: #f0fdf4;
   }

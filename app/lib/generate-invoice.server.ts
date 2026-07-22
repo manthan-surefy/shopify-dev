@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import { Order, Invoice, Shop, ShopSettings } from "./models.server";
-import { nextInvoiceNumber } from "./invoice-number.server";
+import { nextDocumentNumber } from "./invoice-number.server";
 import { renderInvoicePdf } from "./pdf.server";
 import { sendInvoiceEmail } from "./email.server";
+import { isOrderWithinPlanLimit } from "./plan-limits.server";
 
 const DEFAULT_DOWNLOAD_LINK_TTL_DAYS = 30;
 
@@ -16,6 +17,7 @@ type GenerateInvoiceArgs = {
   sendEmail?: boolean;
   /** Bypass idempotency check and re-render the PDF (manual "Regenerate") */
   force?: boolean;
+  bypassLimit?: boolean;
 };
 
 /**
@@ -31,6 +33,7 @@ export async function generateInvoiceForOrder({
   refundData = null,
   sendEmail = false,
   force = false,
+  bypassLimit = false,
 }: GenerateInvoiceArgs) {
   const order = await Order.findOne({ shop_domain: shopDomain, shopify_order_id: orderId });
   if (!order) throw new Error(`Order ${orderId} not found for shop ${shopDomain}`);
@@ -53,14 +56,34 @@ export async function generateInvoiceForOrder({
     return existing;
   }
 
-  const settings = await ShopSettings.findOne({ shop_domain: shopDomain }).lean<any>();
-  const templateId = settings?.selected_template_id || "bold-banner";
+  const settings = await ShopSettings.findOne({ shop_domain: shopDomain });
+  
+  const templateId = isCreditNote 
+    ? (settings?.selected_template_refund_id || "rf-bold-banner") 
+    : (settings?.selected_template_id || "bold-banner");
+
+  let customizations = null;
+  if (settings?.template_customizations) {
+    customizations = settings.template_customizations instanceof Map
+      ? settings.template_customizations.get(templateId)
+      : (settings.template_customizations as any)[templateId];
+  }
+
   const ttlDays = settings?.download_retention_days || DEFAULT_DOWNLOAD_LINK_TTL_DAYS;
 
+  // Check invoice limit for the calendar month of the order
+  if (!isCreditNote && !bypassLimit) {
+    const check = await isOrderWithinPlanLimit(shopDomain, orderId);
+    if (!check.allowed) {
+      throw new Error(`Order ${check.orderName} (Rank #${check.rank}) exceeds your monthly plan limit of ${check.limit} invoices for the ${check.planDisplayName}. Please upgrade your subscription.`);
+    }
+  }
+
   // Reuse the existing number on regeneration — issued numbers are never reassigned.
-  const invoiceNumber =
-    existing?.invoice_number ??
-    (await nextInvoiceNumber(shopDomain, isCreditNote ? `${shop.invoice_prefix || "INV"}-CN` : undefined));
+  let invoiceNumber = existing?.invoice_number;
+  if (!invoiceNumber) {
+    invoiceNumber = await nextDocumentNumber(shopDomain, isCreditNote ? "credit_note" : "invoice");
+  }
 
   const pdfBuffer = await renderInvoicePdf({
     order,
@@ -69,6 +92,7 @@ export async function generateInvoiceForOrder({
     isCreditNote,
     refundData,
     templateId,
+    customizations,
   });
 
   const total = isCreditNote

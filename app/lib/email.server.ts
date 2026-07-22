@@ -56,19 +56,14 @@ export async function sendInvoiceEmail({
 
   const docLabel = isCreditNote ? "Credit Note" : "Invoice";
   const fromName = senderName || process.env.FROM_NAME || shopName;
-  const fromEmail = process.env.FROM_EMAIL || process.env.SMTP_USER;
+  const fromEmail = process.env.SMTP_USER || "alphatechnolabs@gmail.com";
 
   await t.sendMail({
     from: `"${fromName}" <${fromEmail}>`,
     to,
     replyTo: replyTo || undefined,
     subject: `${docLabel} ${invoiceNumber} from ${shopName}`,
-    text:
-      `Hi,\n\n` +
-      `Your ${docLabel.toLowerCase()} ${invoiceNumber}` +
-      `${total ? ` (${total} ${currency || ""})` : ""} from ${shopName} is attached.\n\n` +
-      `You can also download it securely here (link expires in 30 days):\n${downloadUrl}\n\n` +
-      `Thanks,\n${shopName}`,
+    text: "Thank you for shopping with us.",
     attachments: [
       {
         filename: `${invoiceNumber}.pdf`,
